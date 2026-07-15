@@ -523,6 +523,7 @@ NATIVE_EFFORT_SCHEMA_BY_MODEL: dict = {
     "claude-opus-4.7": "output_config",
     "claude-opus-4.8": "output_config",
     "claude-sonnet-4.6": "output_config",
+    "gpt-5.6-sol": "reasoning",  # GPT는 reasoning 스키마 사용(probe_all_schemas 확인) — output_config 아님
 }
 
 # Valid effort enum accepted by the backend (lowercase).
