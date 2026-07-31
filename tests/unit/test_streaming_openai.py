@@ -1427,7 +1427,78 @@ class TestStreamingOpenaiTruncationDetection:
         print(f"Comparing finish_reason: Expected 'tool_calls', Got chunk: {final_chunk}")
         assert '"finish_reason": "tool_calls"' in final_chunk
         print("✓ finish_reason is tool_calls (not confused with content truncation)")
-    
+
+    @pytest.mark.asyncio
+    async def test_finish_reason_is_length_with_tools_when_detect_flag_enabled(self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Reports length when a tool-call turn ends without completion signals
+                      and TRUNCATION_DETECT_WITH_TOOLS is enabled.
+        Goal: A stream that dies after emitting well-formed tool calls must not look
+              like a clean tool_calls completion. Per-tool detection cannot see a tool
+              call the model never emitted, so the missing completion signal is the
+              only evidence the turn was cut short.
+        """
+        print("Setup: Mock stream with tool calls, no completion signals, flag enabled...")
+
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Let me call a tool")
+            yield KiroEvent(type="tool_use", tool_use={
+                "id": "call_1", "type": "function",
+                "function": {"name": "get_weather", "arguments": "{}"}
+            })
+            # Stream dies here — no usage/context_usage event ever arrives
+
+        print("Action: Streaming to OpenAI format...")
+        chunks = []
+
+        with patch('kiro.streaming_openai.TRUNCATION_DETECT_WITH_TOOLS', True):
+            with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+                with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                    async for chunk in stream_kiro_to_openai(
+                        mock_http_client, mock_response, "claude-sonnet-4",
+                        mock_model_cache, mock_auth_manager
+                    ):
+                        chunks.append(chunk)
+
+        print(f"Received {len(chunks)} chunks")
+
+        final_chunk = chunks[-2]  # Before [DONE]
+        print(f"Comparing finish_reason: Expected 'length', Got chunk: {final_chunk}")
+        assert '"finish_reason": "length"' in final_chunk
+        print("✓ finish_reason is length when a tool-call turn was truncated")
+
+    @pytest.mark.asyncio
+    async def test_tool_only_turn_without_content_is_detected_when_flag_enabled(self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Detects truncation on a turn that emitted tool calls and no text.
+        Goal: The old detector also required len(full_content) > 0, so a pure tool-call
+              turn that died could never be flagged regardless of the tool-call guard.
+        """
+        print("Setup: Mock stream with only a tool call, no content, no completion signals...")
+
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="tool_use", tool_use={
+                "id": "call_1", "type": "function",
+                "function": {"name": "write_file", "arguments": "{}"}
+            })
+
+        print("Action: Streaming to OpenAI format...")
+        chunks = []
+
+        with patch('kiro.streaming_openai.TRUNCATION_DETECT_WITH_TOOLS', True):
+            with patch('kiro.streaming_openai.parse_kiro_stream', mock_parse_kiro_stream):
+                with patch('kiro.streaming_openai.parse_bracket_tool_calls', return_value=[]):
+                    async for chunk in stream_kiro_to_openai(
+                        mock_http_client, mock_response, "claude-sonnet-4",
+                        mock_model_cache, mock_auth_manager
+                    ):
+                        chunks.append(chunk)
+
+        final_chunk = chunks[-2]  # Before [DONE]
+        print(f"Comparing finish_reason: Expected 'length', Got chunk: {final_chunk}")
+        assert '"finish_reason": "length"' in final_chunk
+        print("✓ content-free tool-call turn is still detected as truncated")
+
     @pytest.mark.asyncio
     async def test_finish_reason_is_stop_with_completion_signals(self, mock_http_client, mock_response, mock_model_cache, mock_auth_manager):
         """
