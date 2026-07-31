@@ -43,6 +43,7 @@ from kiro.config import (
     FIRST_TOKEN_TIMEOUT,
     FIRST_TOKEN_MAX_RETRIES,
     FAKE_REASONING_HANDLING,
+    TRUNCATION_DETECT_WITH_TOOLS,
 )
 from kiro.tokenizer import count_tokens, count_message_tokens, count_tools_tokens
 
@@ -416,13 +417,15 @@ async def stream_kiro_to_openai_internal(
         all_tool_calls = tool_calls_from_stream + bracket_tool_calls + xml_tool_calls
         all_tool_calls = deduplicate_tool_calls(all_tool_calls)
         
-        # Detect content truncation (missing completion signals)
-        content_was_truncated = (
+        # Detect truncation: the stream ended without the upstream completion
+        # signals, yet it had already produced content or tool calls.
+        stream_ended_incomplete = (
             not stream_completed_normally and
-            len(full_content) > 0 and
-            not all_tool_calls  # Don't confuse with tool call truncation
+            (len(full_content) > 0 or bool(all_tool_calls))
         )
-        
+        content_was_truncated = stream_ended_incomplete and not all_tool_calls
+        truncated_with_tools = stream_ended_incomplete and bool(all_tool_calls)
+
         if content_was_truncated:
             from kiro.config import TRUNCATION_RECOVERY
             logger.error(
@@ -430,9 +433,20 @@ async def stream_kiro_to_openai_internal(
                 f"length={len(full_content)} chars. "
                 f"{'Model will be notified automatically about truncation.' if TRUNCATION_RECOVERY else 'Set TRUNCATION_RECOVERY=true in .env to auto-notify model about truncation.'}"
             )
-        
+
+        if truncated_with_tools:
+            # Per-tool detection only flags a tool call whose JSON arrived
+            # malformed. A tool call the model never got to emit leaves every
+            # parsed tool call well-formed, so this is the only signal that the
+            # turn was cut short.
+            logger.error(
+                f"[TruncationWithTools] Stream ended without completion signals on a turn that "
+                f"produced {len(all_tool_calls)} tool call(s), content={len(full_content)} chars. "
+                f"{'Reporting finish_reason=length.' if TRUNCATION_DETECT_WITH_TOOLS else 'Reporting finish_reason=tool_calls; set TRUNCATION_DETECT_WITH_TOOLS=true to surface it to the client.'}"
+            )
+
         # Determine finish_reason (truncation has highest priority)
-        if content_was_truncated:
+        if content_was_truncated or (truncated_with_tools and TRUNCATION_DETECT_WITH_TOOLS):
             finish_reason = "length"
         elif all_tool_calls:
             finish_reason = "tool_calls"

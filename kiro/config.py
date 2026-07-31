@@ -334,6 +334,35 @@ TOOL_DESCRIPTION_MAX_LENGTH: int = int(os.getenv("TOOL_DESCRIPTION_MAX_LENGTH", 
 # Default: true (enabled)
 TRUNCATION_RECOVERY: bool = os.getenv("TRUNCATION_RECOVERY", "true").lower() in ("true", "1", "yes")
 
+# Report truncation on turns that also produced tool calls.
+#
+# Truncation is detected by the ABSENCE of the upstream completion signals
+# (meteringEvent / contextUsageEvent). Historically that check was skipped
+# whenever the turn produced any tool call, on the assumption that per-tool
+# detection covered it. It does not: per-tool detection only catches a tool call
+# whose JSON arrived MALFORMED, never a tool call that never arrived at all.
+# A stream that dies after emitting two well-formed tool calls therefore looks
+# like a clean completion to the client.
+#
+# The detection now always runs and always logs. This flag controls only whether
+# the wire response changes (finish_reason "length" / stop_reason "max_tokens")
+# instead of reporting a normal tool-call turn.
+#
+# Measured on 2026-07-31 by driving tool-calling turns through a throwaway
+# gateway instance and scanning the raw upstream stream: 12/12 turns that
+# produced tool calls (including 167KB tool-call payloads) also emitted the
+# contextUsageEvent completion signal, and 0 omitted it. So a tool-call turn
+# missing the signal really was cut short — the guard this replaces was not
+# protecting a legitimate case.
+#
+# Default: false anyway. 12 samples from one account over half an hour is not
+# enough to justify changing the wire contract of every tool-call turn on a live
+# agent; the ERROR log fires either way, so enable this only after
+# "[TruncationWithTools]" has been observed in your own production logs.
+TRUNCATION_DETECT_WITH_TOOLS: bool = os.getenv(
+    "TRUNCATION_DETECT_WITH_TOOLS", "false"
+).lower() in ("true", "1", "yes")
+
 # ==================================================================================================
 # Logging Settings
 # ==================================================================================================
@@ -529,10 +558,26 @@ NATIVE_EFFORT_SCHEMA_BY_MODEL: dict = {
 # Valid effort enum accepted by the backend (lowercase).
 VALID_EFFORT_LEVELS: list = ["low", "medium", "high", "xhigh", "max"]
 
+# The enum is per-SCHEMA, not global. Probed against
+# runtime.us-east-1.kiro.dev/generateAssistantResponse on 2026-07-31 by sending a
+# deliberately invalid effort and reading the enum out of the 400:
+#   output_config (claude-opus-4.8) -> ["low","medium","high","xhigh","max"]
+#   reasoning     (gpt-5.6-sol)     -> ["none","low","medium","high","xhigh","max"]
+# Only the reasoning schema accepts "none"; sending it to an output_config model
+# returns 400. Clients may pass reasoning_effort="none" (it is in the OpenAI
+# request model), so it has to be validated per schema rather than dropped.
+VALID_EFFORT_LEVELS_BY_SCHEMA: dict = {
+    "output_config": ["low", "medium", "high", "xhigh", "max"],
+    "reasoning": ["none", "low", "medium", "high", "xhigh", "max"],
+}
+
 # Map OpenAI/Anthropic reasoning_effort values to the backend effort enum.
 # OpenAI's "minimal" has no backend equivalent and maps to "low".
+# "none" passes through unchanged but is only accepted by the reasoning schema
+# (see VALID_EFFORT_LEVELS_BY_SCHEMA); output_config models reject it with a 400.
 EFFORT_LEVEL_ALIASES: dict = {
     "minimal": "low",
+    "none": "none",
     "low": "low",
     "medium": "medium",
     "high": "high",
@@ -556,9 +601,22 @@ DEFAULT_EFFORT_LEVEL: Optional[str] = (
 # Payload Size Guard Settings
 # ==================================================================================================
 
-# Payload size limit in bytes (Kiro API rejects > ~615KB with cryptic 400 error)
-# Default 600KB provides safety margin below the ~615KB hard limit
-KIRO_MAX_PAYLOAD_BYTES: int = int(os.getenv("KIRO_MAX_PAYLOAD_BYTES", "600000"))
+# Payload size limit in bytes.
+#
+# Probed live against runtime.us-east-1.kiro.dev on 2026-07-31 by sweeping the
+# encoded request body (probe_payload_limit.py):
+#     949,931 -> 200 OK        999,931 -> 200 OK
+#   1,048,507 -> 400 "Input content length exceeds threshold."
+# The real threshold is 1 MiB (1,048,576), and crossing it produces an explicit
+# 400 — not a 500, and not a silently truncated stream.
+#
+# The previous value of 600000 came with a comment claiming a "~615KB hard limit
+# with cryptic 400 error". That was wrong by ~40%: payloads between 615KB and
+# 1MiB are accepted normally, so trimming at 600KB discarded conversation history
+# that the upstream would have taken.
+#
+# Default 1,000,000 leaves a ~48KB margin under the observed threshold.
+KIRO_MAX_PAYLOAD_BYTES: int = int(os.getenv("KIRO_MAX_PAYLOAD_BYTES", "1000000"))
 
 # Auto-trim payload when over limit (default: false - disabled)
 # Enable this if you use many tools (30+) and hit "Improperly formed request" errors

@@ -1572,7 +1572,41 @@ class TestStreamingAnthropicTruncationDetection:
         print(f"Comparing stop_reason: Expected 'max_tokens', Got event: {message_delta_events[0]}")
         assert "max_tokens" in message_delta_events[0]
         print("✓ stop_reason is max_tokens when truncated")
-    
+
+    @pytest.mark.asyncio
+    async def test_stop_reason_is_max_tokens_with_tools_when_detect_flag_enabled(self, mock_response, mock_model_cache, mock_auth_manager):
+        """
+        What it does: Reports max_tokens when a tool-use turn ends without completion
+                      signals and TRUNCATION_DETECT_WITH_TOOLS is enabled.
+        Goal: Same defect as the OpenAI path — per-tool detection only catches a
+              malformed tool call, never one the model never got to emit.
+        """
+        print("Setup: Mock stream with a tool use, no completion signals, flag enabled...")
+
+        async def mock_parse_kiro_stream(*args, **kwargs):
+            yield KiroEvent(type="content", content="Let me call a tool")
+            yield KiroEvent(type="tool_use", tool_use={
+                "id": "call_1", "name": "get_weather", "input": {}
+            })
+            # Stream dies here — no context_usage event ever arrives
+
+        print("Action: Streaming to Anthropic format...")
+        events = []
+
+        with patch('kiro.streaming_anthropic.TRUNCATION_DETECT_WITH_TOOLS', True):
+            with patch('kiro.streaming_anthropic.parse_kiro_stream', mock_parse_kiro_stream):
+                with patch('kiro.streaming_anthropic.parse_bracket_tool_calls', return_value=[]):
+                    async for event in stream_kiro_to_anthropic(
+                        mock_response, "claude-sonnet-4", mock_model_cache, mock_auth_manager
+                    ):
+                        events.append(event)
+
+        message_delta_events = [e for e in events if "message_delta" in e]
+        assert len(message_delta_events) >= 1
+        print(f"Comparing stop_reason: Expected 'max_tokens', Got event: {message_delta_events[0]}")
+        assert "max_tokens" in message_delta_events[0]
+        print("✓ stop_reason is max_tokens when a tool-use turn was truncated")
+
     @pytest.mark.asyncio
     async def test_stop_reason_is_tool_use_even_without_completion_signals(self, mock_response, mock_model_cache, mock_auth_manager):
         """

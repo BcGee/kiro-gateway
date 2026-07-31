@@ -15,6 +15,7 @@ Tests for:
 
 import pytest
 import asyncio
+import httpx
 from unittest.mock import AsyncMock, MagicMock, patch
 from dataclasses import asdict
 
@@ -1215,7 +1216,40 @@ class TestStreamingCoreErrorHandling:
                         pass
         
         print("✓ GeneratorExit propagated correctly")
-    
+
+    @pytest.mark.asyncio
+    async def test_read_timeout_mid_stream_finalizes_with_partial_content(self, mock_response, mock_parser):
+        """
+        What it does: Ends the stream gracefully when the upstream goes silent
+                      mid-stream past STREAMING_READ_TIMEOUT.
+        Goal: httpx.ReadTimeout is a TimeoutException, not a ReadError, so it used to
+              escape the mid-stream drop handler and kill the stream with a hard error,
+              discarding content already streamed to the client. The partial content
+              must survive; the missing completion signals are what flag the truncation
+              downstream.
+        """
+        print("Setup: Mock response that stalls with ReadTimeout after one chunk...")
+
+        async def mock_aiter_bytes():
+            yield b'chunk1'
+            raise httpx.ReadTimeout("timed out")
+
+        mock_response.aiter_bytes = mock_aiter_bytes
+        mock_parser.feed.return_value = [{"type": "content", "data": "Hello"}]
+        mock_parser.get_tool_calls.return_value = []
+
+        print("Action: Parsing stream that stalls mid-stream...")
+        events = []
+
+        with patch('kiro.streaming_core.AwsEventStreamParser', return_value=mock_parser):
+            with patch('kiro.streaming_core.FAKE_REASONING_ENABLED', False):
+                async for event in parse_kiro_stream(mock_response, first_token_timeout=30):
+                    events.append(event)
+
+        print(f"Received {len(events)} events without raising")
+        assert any(e.type == "content" and e.content == "Hello" for e in events)
+        print("✓ ReadTimeout mid-stream finalized with partial content instead of raising")
+
     @pytest.mark.asyncio
     async def test_propagates_other_exceptions(self, mock_response, mock_parser):
         """

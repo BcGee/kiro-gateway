@@ -200,12 +200,18 @@ async def parse_kiro_stream(
                 
                 async for event in _process_chunk(parser, chunk, thinking_parser):
                     yield event
-        except (httpx.RemoteProtocolError, httpx.ReadError) as e:
+        except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ReadTimeout) as e:
             # Upstream Kiro closed the connection before completing the chunked
-            # body (incomplete chunked read). Content was already streamed, so we
-            # cannot retry without duplicating output to the client. End the stream
+            # body (incomplete chunked read), or went silent past
+            # STREAMING_READ_TIMEOUT. Content was already streamed, so we cannot
+            # retry without duplicating output to the client. End the stream
             # gracefully and fall through to the finalization below so the client
             # keeps the partial content + a proper finish marker instead of HTTP 500.
+            #
+            # ReadTimeout is httpx.TimeoutException, NOT httpx.ReadError, so it
+            # used to escape this handler and kill the stream with a hard error.
+            # Either way the completion signals never arrive, so the truncation
+            # detection downstream is what tells the client the turn was cut.
             logger.warning(
                 "Upstream connection dropped mid-stream [{}: {}] - finalizing with partial content",
                 type(e).__name__,

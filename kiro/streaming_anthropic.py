@@ -49,7 +49,12 @@ from kiro.streaming_core import (
 )
 from kiro.tokenizer import count_tokens, estimate_request_tokens
 from kiro.parsers import parse_bracket_tool_calls, deduplicate_tool_calls, StreamingXmlToolGate
-from kiro.config import FIRST_TOKEN_TIMEOUT, FIRST_TOKEN_MAX_RETRIES, FAKE_REASONING_HANDLING
+from kiro.config import (
+    FIRST_TOKEN_TIMEOUT,
+    FIRST_TOKEN_MAX_RETRIES,
+    FAKE_REASONING_HANDLING,
+    TRUNCATION_DETECT_WITH_TOOLS,
+)
 
 if TYPE_CHECKING:
     from kiro.auth import KiroAuthManager
@@ -631,13 +636,24 @@ async def stream_kiro_to_anthropic(
                 "index": text_block_index
             })
         
-        # Detect content truncation (missing completion signals)
-        content_was_truncated = (
+        # Detect truncation: the stream ended without the upstream completion
+        # signals, yet it had already produced content or tool blocks.
+        stream_ended_incomplete = (
             not stream_completed_normally and
-            len(full_content) > 0 and
-            not tool_blocks  # Don't confuse with tool call truncation
+            (len(full_content) > 0 or bool(tool_blocks))
         )
-        
+        content_was_truncated = stream_ended_incomplete and not tool_blocks
+        truncated_with_tools = stream_ended_incomplete and bool(tool_blocks)
+
+        if truncated_with_tools:
+            # See the OpenAI path: per-tool detection cannot see a tool call the
+            # model never emitted, so this is the only signal the turn was cut.
+            logger.error(
+                f"[TruncationWithTools] Stream ended without completion signals on a turn that "
+                f"produced {len(tool_blocks)} tool block(s), content={len(full_content)} chars. "
+                f"{'Reporting stop_reason=max_tokens.' if TRUNCATION_DETECT_WITH_TOOLS else 'Reporting stop_reason=tool_use; set TRUNCATION_DETECT_WITH_TOOLS=true to surface it to the client.'}"
+            )
+
         if content_was_truncated:
             from kiro.config import TRUNCATION_RECOVERY
             logger.error(
@@ -660,13 +676,13 @@ async def stream_kiro_to_anthropic(
                 input_tokens = prompt_tokens
         
         # Determine stop reason (truncation has highest priority)
-        if content_was_truncated:
+        if content_was_truncated or (truncated_with_tools and TRUNCATION_DETECT_WITH_TOOLS):
             stop_reason = "max_tokens"
         elif tool_blocks:
             stop_reason = "tool_use"
         else:
             stop_reason = "end_turn"
-        
+
         # Send message_delta with stop_reason and usage
         usage_payload = {
             "output_tokens": output_tokens
@@ -840,14 +856,16 @@ async def collect_anthropic_response(
         if prompt_source != "unknown":
             input_tokens = prompt_tokens
     
-    # Detect content truncation (missing completion signals)
+    # Detect truncation: the stream ended without the upstream completion
+    # signals, yet it had already produced content or tool calls.
     stream_completed_normally = result.context_usage_percentage is not None
-    content_was_truncated = (
+    stream_ended_incomplete = (
         not stream_completed_normally and
-        len(result.content) > 0 and
-        not result.tool_calls  # Don't confuse with tool call truncation
+        (len(result.content) > 0 or bool(result.tool_calls))
     )
-    
+    content_was_truncated = stream_ended_incomplete and not result.tool_calls
+    truncated_with_tools = stream_ended_incomplete and bool(result.tool_calls)
+
     if content_was_truncated:
         from kiro.config import TRUNCATION_RECOVERY
         logger.error(
@@ -855,9 +873,16 @@ async def collect_anthropic_response(
             f"length={len(result.content)} chars. "
             f"{'Model will be notified automatically about truncation.' if TRUNCATION_RECOVERY else 'Set TRUNCATION_RECOVERY=true in .env to auto-notify model about truncation.'}"
         )
-    
+
+    if truncated_with_tools:
+        logger.error(
+            f"[TruncationWithTools] Stream ended without completion signals (non-streaming) on a turn "
+            f"that produced {len(result.tool_calls)} tool call(s), content={len(result.content)} chars. "
+            f"{'Reporting stop_reason=max_tokens.' if TRUNCATION_DETECT_WITH_TOOLS else 'Reporting stop_reason=tool_use; set TRUNCATION_DETECT_WITH_TOOLS=true to surface it to the client.'}"
+        )
+
     # Determine stop reason (truncation has highest priority)
-    if content_was_truncated:
+    if content_was_truncated or (truncated_with_tools and TRUNCATION_DETECT_WITH_TOOLS):
         stop_reason = "max_tokens"
     elif result.tool_calls:
         stop_reason = "tool_use"
