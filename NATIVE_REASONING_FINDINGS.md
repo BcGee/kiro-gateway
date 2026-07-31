@@ -118,10 +118,32 @@ reading the 400 message gives:
 | schema | models |
 |---|---|
 | `output_config` | auto, claude-opus-4.6, claude-opus-4.7, claude-opus-4.8, claude-sonnet-4.6 |
+| `reasoning` | gpt-5.6-sol |
 | unsupported (400 "not supported for this model") | claude-sonnet-4, claude-sonnet-4.5, claude-haiku-4.5, claude-opus-4.5, deepseek-3.2, glm-5, minimax-m2.1, minimax-m2.5, qwen3-coder-next |
 
-Only the 4.6+ Anthropic models accept native effort; older/non-Anthropic models
-reject `additionalModelRequestFields` outright.
+An earlier revision of this file claimed "only the 4.6+ Anthropic models accept
+native effort; non-Anthropic models reject `additionalModelRequestFields`
+outright". That is **wrong** — it was written before `gpt-5.6-sol` existed on the
+backend. GPT accepts native effort through the `reasoning` schema.
+
+### The effort enum is per-schema (probed 2026-07-31)
+
+Sending a deliberately invalid effort and reading the enum out of the 400:
+
+| schema | accepted enum |
+|---|---|
+| `output_config` | `low`, `medium`, `high`, `xhigh`, `max` |
+| `reasoning` | **`none`**, `low`, `medium`, `high`, `xhigh`, `max` |
+
+Only the `reasoning` schema accepts `none`. `xhigh` and `max` are both valid on
+gpt-5.6-sol (verified: HTTP 200), so a client sending `reasoning_effort=xhigh` to
+GPT is doing nothing wrong. Sending `reasoning` fields to an output_config model
+returns `property 'reasoning' is not defined in the schema`, which is what makes
+`NATIVE_EFFORT_SCHEMA_BY_MODEL` load-bearing rather than cosmetic.
+
+`VALID_EFFORT_LEVELS_BY_SCHEMA` in `config.py` encodes this; validating against a
+single global list would either drop a legal `none` or let a guaranteed 400
+through.
 
 ### What changed for effort
 
