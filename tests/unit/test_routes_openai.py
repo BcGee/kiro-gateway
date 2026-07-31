@@ -1998,3 +1998,53 @@ class TestChatCompletionsLegacyMode:
         
         assert failover_enabled is False
         print("✅ Legacy mode correctly skips failover loop")
+
+class TestStreamingErrorChunkFinishReason:
+    """
+    An upstream failure that happens after the SSE stream has started cannot be
+    reported as an HTTP error status — the 200 and headers are already on the
+    wire. The gateway emits the error in-band instead.
+
+    Reproduced live on 2026-07-31: an upstream 429 INSUFFICIENT_MODEL_CAPACITY
+    reached the agent as HTTP 200 + finish_reason "stop" + the error string as
+    assistant content. The agent stored the error text as the model's answer and
+    never retried, because "stop" means the model finished normally.
+    """
+
+    @patch('kiro.routes_openai.KiroHttpClient')
+    def test_error_chunk_reports_length_not_stop(
+        self, mock_kiro_http_client_class, test_client, valid_proxy_api_key
+    ):
+        """
+        What it does: Checks the in-band error chunk's finish_reason.
+        Goal: "stop" tells the client the turn completed normally, which turns an
+              upstream outage into a silently short but "successful" answer.
+        """
+        print("\n--- Test: streaming error chunk must not claim a normal stop ---")
+
+        mock_client_instance = AsyncMock()
+        mock_client_instance.request_with_retry = AsyncMock(
+            side_effect=Exception("Upstream API error: INSUFFICIENT_MODEL_CAPACITY")
+        )
+        mock_client_instance.close = AsyncMock()
+        mock_kiro_http_client_class.return_value = mock_client_instance
+
+        print("Action: POST with stream=true while the upstream fails...")
+        response = test_client.post(
+            "/v1/chat/completions",
+            headers={"Authorization": f"Bearer {valid_proxy_api_key}"},
+            json={
+                "model": "claude-sonnet-4-5",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "stream": True,
+            },
+        )
+        body = response.text
+        print(f"Body (first 300 chars): {body[:300]}")
+
+        assert "[kiro-gateway error]" in body, "error should be surfaced in-band"
+        assert '"finish_reason": "stop"' not in body, \
+            "an upstream failure must not be reported as a normal completion"
+        assert '"finish_reason": "length"' in body, \
+            "the client needs a finish_reason that means 'incomplete'"
+        print("✅ error chunk reports length, not stop")
