@@ -401,6 +401,13 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                             # prefill). Cannot raise an HTTP error now — that triggers
                             # Starlette's "response already started". Emit the error
                             # in-band as an SSE chunk + [DONE] and end cleanly.
+                            #
+                            # finish_reason MUST NOT be "stop": that means "the model
+                            # finished normally", so the client accepts this error text
+                            # as the assistant's answer, stores it in the conversation,
+                            # and never retries — the request looks like a short but
+                            # successful turn. "length" is the only standard value that
+                            # says "this response is incomplete".
                             try:
                                 import time as _t
                                 err_chunk = {
@@ -411,7 +418,7 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                                     "choices": [{
                                         "index": 0,
                                         "delta": {"content": f"\n[kiro-gateway error] {e}"},
-                                        "finish_reason": "stop"
+                                        "finish_reason": "length"
                                     }]
                                 }
                                 yield f"data: {json.dumps(err_chunk, ensure_ascii=False)}\n\n"
@@ -711,6 +718,12 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                     # here makes Starlette throw "response already started". Instead,
                     # emit the error in-band as an OpenAI SSE chunk + [DONE] and end
                     # the generator cleanly. The finally block still logs it as 500.
+                    #
+                    # finish_reason MUST NOT be "stop": that means "the model finished
+                    # normally", so the client accepts this error text as the
+                    # assistant's answer, stores it in the conversation, and never
+                    # retries — the request looks like a short but successful turn.
+                    # "length" is the only standard value that says "incomplete".
                     try:
                         import time as _t
                         err_chunk = {
@@ -721,7 +734,7 @@ async def chat_completions(request: Request, request_data: ChatCompletionRequest
                             "choices": [{
                                 "index": 0,
                                 "delta": {"content": f"\n[kiro-gateway error] {e}"},
-                                "finish_reason": "stop"
+                                "finish_reason": "length"
                             }]
                         }
                         yield f"data: {json.dumps(err_chunk, ensure_ascii=False)}\n\n"
