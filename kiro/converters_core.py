@@ -44,6 +44,7 @@ from kiro.config import (
     NATIVE_REASONING_ENABLED,
     NATIVE_EFFORT_SCHEMA_BY_MODEL,
     VALID_EFFORT_LEVELS,
+    VALID_EFFORT_LEVELS_BY_SCHEMA,
     EFFORT_LEVEL_ALIASES,
     DEFAULT_EFFORT_LEVEL,
     KIRO_MAX_PAYLOAD_BYTES,
@@ -466,7 +467,8 @@ def build_native_effort_fields(
       - The "output_config" schema shape is:
             {"thinking": {"type": "adaptive", "display": "summarized"},
              "output_config": {"effort": "<level>"}}
-      - The effort value must be lowercase and one of VALID_EFFORT_LEVELS.
+      - The effort value must be lowercase and accepted by that model's schema
+        (see VALID_EFFORT_LEVELS_BY_SCHEMA — "none" is reasoning-schema only).
 
     Args:
         model_id: Resolved Kiro model ID (dot form, e.g. "claude-opus-4.8")
@@ -486,8 +488,15 @@ def build_native_effort_fields(
         return None
 
     level = EFFORT_LEVEL_ALIASES.get(effort_level.lower())
-    if level not in VALID_EFFORT_LEVELS:
-        logger.warning(f"Invalid effort level '{effort_level}' for native effort; skipping")
+    # The accepted enum differs per schema — "none" exists only on the reasoning
+    # schema, so validating against a single global list either rejects a legal
+    # value or lets a 400 through.
+    allowed = VALID_EFFORT_LEVELS_BY_SCHEMA.get(schema, VALID_EFFORT_LEVELS)
+    if level not in allowed:
+        logger.warning(
+            f"Effort level '{effort_level}' is not accepted by the '{schema}' schema "
+            f"used by model '{model_id}' (allowed: {allowed}); skipping native effort"
+        )
         return None
 
     if schema == "output_config":
@@ -1669,14 +1678,26 @@ def build_kiro_payload(
             if effort_fields:
                 payload["additionalModelRequestFields"] = effort_fields
 
-    # Payload size guard — auto-trim if enabled
-    if AUTO_TRIM_PAYLOAD:
-        payload_size = check_payload_size(payload)
-        if payload_size > KIRO_MAX_PAYLOAD_BYTES:
+    # Payload size guard — always measure, trim only when enabled.
+    # The measurement used to live inside the AUTO_TRIM_PAYLOAD branch, so the
+    # default configuration (trim disabled) sent oversized payloads with no
+    # check and no log line at all. Kiro rejects payloads above 1 MiB with an
+    # explicit 400, so an oversized request must be visible whether or not we are
+    # allowed to fix it automatically.
+    payload_size = check_payload_size(payload)
+    if payload_size > KIRO_MAX_PAYLOAD_BYTES:
+        if AUTO_TRIM_PAYLOAD:
             stats = trim_payload_to_limit(payload, KIRO_MAX_PAYLOAD_BYTES)
             logger.info(
                 f"Trimmed conversation history: {stats.original_entries} -> {stats.final_entries} messages "
                 f"({stats.original_bytes} -> {stats.final_bytes} bytes)"
+            )
+        else:
+            logger.warning(
+                f"[OversizedPayload] {payload_size} bytes exceeds KIRO_MAX_PAYLOAD_BYTES "
+                f"({KIRO_MAX_PAYLOAD_BYTES}); sending as-is because AUTO_TRIM_PAYLOAD is disabled. "
+                f"Kiro returns 400 'Input content length exceeds threshold.' above 1 MiB. "
+                f"Set AUTO_TRIM_PAYLOAD=true to trim history."
             )
 
     return KiroPayloadResult(payload=payload, tool_documentation=tool_documentation)

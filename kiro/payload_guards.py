@@ -20,8 +20,11 @@
 """
 Payload size guard for Kiro API requests.
 
-The Kiro API rejects payloads exceeding ~615KB with a misleading
-"Improperly formed request." (reason: null) error. This module provides:
+The Kiro API rejects payloads exceeding 1 MiB with
+"Input content length exceeds threshold." (probed 2026-07-31; see
+KIRO_MAX_PAYLOAD_BYTES in config.py). Malformed oversized payloads can also
+surface as a misleading "Improperly formed request." (reason: null). This module
+provides:
 - Pre-flight size checking
 - Auto-trimming of oldest history entries to fit under the limit
 

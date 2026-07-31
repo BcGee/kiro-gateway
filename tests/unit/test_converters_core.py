@@ -39,6 +39,7 @@ from kiro.converters_core import (
     UnifiedMessage,
     UnifiedTool,
     ThinkingConfig,
+    build_native_effort_fields,
 )
 
 # Test data for images - 1x1 pixel JPEG
@@ -6474,3 +6475,107 @@ class TestBuildKiroPayloadWithThinkingConfig:
         print(f"Checking for <max_thinking_length>7000</max_thinking_length> in content...")
         assert "<max_thinking_length>7000</max_thinking_length>" in content
         assert "<thinking_mode>enabled</thinking_mode>" in content
+
+# ==================================================================================================
+# Tests for build_native_effort_fields
+# ==================================================================================================
+
+class TestBuildNativeEffortFields:
+    """
+    Tests for the per-model native effort payload.
+
+    The accepted effort enum was probed live against
+    runtime.us-east-1.kiro.dev/generateAssistantResponse on 2026-07-31 by sending
+    an invalid value and reading the enum out of the 400 response:
+      output_config (claude-opus-4.8) -> ["low","medium","high","xhigh","max"]
+      reasoning     (gpt-5.6-sol)     -> ["none","low","medium","high","xhigh","max"]
+    """
+
+    def test_output_config_schema_shape(self):
+        """
+        What it does: Builds the output_config shape for an Anthropic 4.6+ model.
+        Goal: Verify the thinking/output_config wrapper the Kiro client sends.
+        """
+        print("Action: Building effort fields for claude-opus-4.8 at high...")
+        fields = build_native_effort_fields("claude-opus-4.8", "high")
+
+        print(f"Got: {fields}")
+        assert fields == {
+            "thinking": {"type": "adaptive", "display": "summarized"},
+            "output_config": {"effort": "high"},
+        }
+        print("✓ output_config shape is correct")
+
+    def test_reasoning_schema_shape(self):
+        """
+        What it does: Builds the reasoning shape for gpt-5.6-sol.
+        Goal: GPT uses a different wrapper; sending output_config to it 400s.
+        """
+        print("Action: Building effort fields for gpt-5.6-sol at xhigh...")
+        fields = build_native_effort_fields("gpt-5.6-sol", "xhigh")
+
+        print(f"Got: {fields}")
+        assert fields == {"reasoning": {"effort": "xhigh"}}
+        print("✓ reasoning shape is correct and xhigh is accepted")
+
+    def test_none_effort_allowed_on_reasoning_schema(self):
+        """
+        What it does: Passes reasoning_effort="none" through for gpt-5.6-sol.
+        Goal: "none" is in the reasoning schema enum and is a legal client value,
+              so it must reach the backend instead of being silently dropped.
+        """
+        print("Action: Building effort fields for gpt-5.6-sol at none...")
+        fields = build_native_effort_fields("gpt-5.6-sol", "none")
+
+        print(f"Got: {fields}")
+        assert fields == {"reasoning": {"effort": "none"}}
+        print("✓ none is forwarded on the reasoning schema")
+
+    def test_none_effort_rejected_on_output_config_schema(self):
+        """
+        What it does: Drops reasoning_effort="none" for an output_config model.
+        Goal: The output_config enum has no "none"; forwarding it would make the
+              upstream return 400 and fail the whole request.
+        """
+        print("Action: Building effort fields for claude-opus-4.8 at none...")
+        fields = build_native_effort_fields("claude-opus-4.8", "none")
+
+        print(f"Got: {fields}")
+        assert fields is None
+        print("✓ none is refused for output_config rather than sent upstream")
+
+    def test_minimal_is_aliased_to_low(self):
+        """
+        What it does: Maps OpenAI's "minimal" onto the backend's "low".
+        Goal: "minimal" has no backend equivalent in either schema.
+        """
+        print("Action: Building effort fields for claude-opus-4.8 at minimal...")
+        fields = build_native_effort_fields("claude-opus-4.8", "minimal")
+
+        print(f"Got: {fields}")
+        assert fields["output_config"]["effort"] == "low"
+        print("✓ minimal is aliased to low")
+
+    def test_unsupported_model_returns_none(self):
+        """
+        What it does: Skips native effort for a model with no schema entry.
+        Goal: Those models reject additionalModelRequestFields outright.
+        """
+        print("Action: Building effort fields for claude-sonnet-4...")
+        fields = build_native_effort_fields("claude-sonnet-4", "high")
+
+        print(f"Got: {fields}")
+        assert fields is None
+        print("✓ unsupported model gets no effort field")
+
+    def test_no_effort_requested_returns_none(self):
+        """
+        What it does: Returns None when the client asked for no effort.
+        Goal: Absence of reasoning_effort must not add the field at all.
+        """
+        print("Action: Building effort fields with effort_level=None...")
+        fields = build_native_effort_fields("gpt-5.6-sol", None)
+
+        print(f"Got: {fields}")
+        assert fields is None
+        print("✓ no effort requested means no field")
