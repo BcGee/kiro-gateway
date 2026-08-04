@@ -474,6 +474,31 @@ class TestStripXmlToolCalls:
         assert strip_xml_tool_calls("plain text") == "plain text"
         assert strip_xml_tool_calls("") == ""
 
+    def test_strip_orphaned_parameter_block(self):
+        """A parameter body whose <invoke> wrapper never arrived.
+
+        The backend can consume the <invoke> as a real structured tool call and
+        still forward the parameter body on the text channel. Nothing is left to
+        anchor on, so the guard used to return the text untouched and the raw
+        block rendered as prose. Observed 2026-08-04 with claude-opus-4.8.
+        """
+        text = ('SCRUM-393을 어떻게 처리할까요?">\n'
+                '<parameter name="choices">["재검증", "보강 후 PR"]</parameter>')
+        cleaned = strip_xml_tool_calls(text)
+        assert "<parameter" not in cleaned
+        assert "재검증" not in cleaned
+        assert cleaned == "SCRUM-393을 어떻게 처리할까요?"
+
+    def test_strip_unterminated_orphaned_parameter(self):
+        """The orphaned block often runs to end-of-content with no closing tag."""
+        text = 'question?">\n<parameter name="choices">["a","b","c"]'
+        assert strip_xml_tool_calls(text) == "question?"
+
+    def test_generic_parameter_tag_without_name_is_kept(self):
+        """Only the tool-call shape is stripped, not any <parameter> in prose."""
+        text = "see this:\n```xml\n<parameter>generic</parameter>\n```"
+        assert "generic" in strip_xml_tool_calls(text)
+
 
 class TestStreamingXmlToolGate:
     """Tests for the incremental StreamingXmlToolGate."""
@@ -503,6 +528,20 @@ class TestStreamingXmlToolGate:
         emitted, calls = self._feed_all(gate, "Reading now." + self.XML, chunk_size=3)
         assert emitted == "Reading now."
         assert len(calls) == 1
+
+    def test_orphaned_parameter_does_not_stream_to_client(self):
+        """"<parameter" has to be a marker in its own right.
+
+        When the backend consumes the <invoke> wrapper as a structured call but
+        forwards the parameter body as text, the gate saw no marker, never
+        started buffering, and streamed the raw block straight through.
+        """
+        orphan = 'How should I proceed?">\n<parameter name="choices">["a","b"]'
+        gate = StreamingXmlToolGate()
+        emitted, calls = self._feed_all(gate, orphan, chunk_size=7)
+        assert "<parameter" not in emitted
+        assert '["a","b"]' not in emitted
+        assert emitted.startswith("How should I proceed?")
 
     def test_plain_prose_with_angle_brackets(self):
         # Lone < and > in prose must NOT be withheld.

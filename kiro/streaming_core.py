@@ -370,10 +370,13 @@ async def collect_stream_to_result(
 
     # Recover Anthropic XML tool calls that leaked into the text channel and
     # strip the raw XML from the visible content so it doesn't render as text.
+    # The strip runs even when nothing was recovered: an orphaned <parameter>
+    # block (its <invoke> wrapper already consumed upstream as a structured
+    # call) yields no tool calls yet still has to be cleaned out of the answer.
     xml_tool_calls = parse_xml_tool_calls(result.content)
     if xml_tool_calls:
         result.tool_calls = deduplicate_tool_calls(result.tool_calls + xml_tool_calls)
-        result.content = strip_xml_tool_calls(result.content)
+    result.content = strip_xml_tool_calls(result.content)
 
     return result
 
