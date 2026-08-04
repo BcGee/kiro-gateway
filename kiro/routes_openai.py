@@ -63,27 +63,39 @@ except ImportError:
 
 # --- Security scheme ---
 api_key_header = APIKeyHeader(name="Authorization", auto_error=False)
+# Anthropic-compatible clients (e.g. Claude Desktop gateway mode) send the key
+# via the x-api-key header instead of Authorization: Bearer. Accept both so
+# model discovery (/v1/models) works under either scheme.
+api_key_header_x = APIKeyHeader(name="x-api-key", auto_error=False)
 
 
-async def verify_api_key(auth_header: str = Security(api_key_header)) -> bool:
+async def verify_api_key(
+    auth_header: str = Security(api_key_header),
+    x_api_key: str = Security(api_key_header_x),
+) -> bool:
     """
-    Verify API key in Authorization header.
-    
-    Expects format: "Bearer {PROXY_API_KEY}"
-    
+    Verify API key from either the Authorization or x-api-key header.
+
+    Accepted formats:
+        - Authorization: "Bearer {PROXY_API_KEY}" (native / existing clients)
+        - x-api-key: "{PROXY_API_KEY}" (Anthropic-compatible clients)
+
     Args:
         auth_header: Authorization header value
-    
+        x_api_key: x-api-key header value
+
     Returns:
         True if key is valid
-    
+
     Raises:
         HTTPException: 401 if key is invalid or missing
     """
-    if not auth_header or auth_header != f"Bearer {PROXY_API_KEY}":
-        logger.warning("Access attempt with invalid API key.")
-        raise HTTPException(status_code=401, detail="Invalid or missing API Key")
-    return True
+    if auth_header == f"Bearer {PROXY_API_KEY}":
+        return True
+    if x_api_key == PROXY_API_KEY:
+        return True
+    logger.warning("Access attempt with invalid API key.")
+    raise HTTPException(status_code=401, detail="Invalid or missing API Key")
 
 
 # --- Router ---
