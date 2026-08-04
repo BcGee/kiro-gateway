@@ -170,6 +170,26 @@ _XML_PARAM_RE = re.compile(
     r'<parameter\s+name\s*=\s*"([^"]+)"\s*>(.*?)</parameter>',
     re.DOTALL,
 )
+# Orphaned fragments. When the backend consumes the <invoke> wrapper as a real
+# structured tool call but still forwards the parameter body on the text
+# channel, what reaches us has no <invoke> left to anchor on — so the recovery
+# path above never fires and the raw parameter block renders as prose. Observed
+# 2026-08-04 with claude-opus-4.8 emitting a Clarify call: the tool executed
+# correctly and `<parameter name="choices">[...]` still showed up in the answer.
+# The unterminated form matters too: the block often runs to end-of-content
+# without a closing tag.
+_XML_ORPHAN_PARAM_RE = re.compile(
+    r'<parameter\s+name\s*=\s*"[^"]*"\s*>.*?(?:</parameter>|\Z)',
+    re.DOTALL,
+)
+# Opening/closing tags left behind once their block is gone.
+_XML_DANGLING_TAG_RE = re.compile(
+    r'</?(?:invoke|parameter|function_calls)\b[^>]*>',
+)
+# Tail of a tag whose opening `<invoke name="` was consumed before it reached
+# us: the attribute value ran into the visible text and only the closing `">`
+# survives at the very end.
+_XML_DANGLING_ATTR_TAIL_RE = re.compile(r'["\']\s*>\s*\Z')
 # Matches a whole <function_calls>...</function_calls> wrapper, or a bare run of
 # <invoke> blocks, so we can excise them from the visible content.
 _XML_FUNCTION_CALLS_RE = re.compile(
@@ -260,22 +280,41 @@ def strip_xml_tool_calls(response_text: str) -> str:
 
     Used after :func:`parse_xml_tool_calls` so the recovered XML does not leak
     into the visible assistant text. Strips the ``<function_calls>`` wrapper
-    when present, then any stray bare ``<invoke>...</invoke>`` blocks, and
+    when present, then any stray bare ``<invoke>...</invoke>`` blocks, then any
+    orphaned ``<parameter>`` body whose ``<invoke>`` wrapper never arrived, and
     tidies the surrounding whitespace.
+
+    The orphan case must be handled without an ``<invoke>`` anchor: the guard
+    used to require one, so a parameter block that arrived alone was returned
+    untouched and rendered as prose.
     """
-    if not response_text or "<invoke" not in response_text:
+    if not response_text:
+        return response_text
+    if not any(marker in response_text for marker in _XML_TOOL_MARKERS):
         return response_text
     cleaned = _XML_FUNCTION_CALLS_RE.sub("", response_text)
     cleaned = _XML_INVOKE_RE.sub("", cleaned)
+    cleaned = _XML_ORPHAN_PARAM_RE.sub("", cleaned)
     # Drop now-empty wrapper tags left dangling and collapse the blank gap.
-    cleaned = cleaned.replace("<function_calls>", "").replace("</function_calls>", "")
+    cleaned = _XML_DANGLING_TAG_RE.sub("", cleaned)
+    # A consumed `<invoke name="...` leaves the tail of its attribute value plus
+    # the `">` that closed the tag. Only reachable inside this function, which
+    # already established that the text carries tool-call XML, so a trailing
+    # quote-bracket here is a remnant rather than prose.
+    cleaned = _XML_DANGLING_ATTR_TAIL_RE.sub("", cleaned)
     return cleaned.strip()
 
 
 # Any of these substrings, appearing at the tail of the streamed-so-far content,
 # means an XML tool-call block MIGHT be starting and we must stop emitting until
 # we know for sure. Kept short so we only ever hold back a tiny suffix.
-_XML_TOOL_MARKERS = ("<function_calls>", "<invoke")
+# "<parameter" is a marker in its own right, not just something found inside an
+# <invoke> block: the backend can consume the <invoke> wrapper as a structured
+# tool call and still forward the parameter body as text. Without it here the
+# streaming gate never starts buffering and the raw block streams straight to
+# the client. Holding is safe — flush() re-emits anything the strict strip
+# regexes decline to remove, so ordinary prose containing the word survives.
+_XML_TOOL_MARKERS = ("<function_calls>", "<invoke", "<parameter")
 # Longest prefix of a marker we might need to hold while waiting for more chunks.
 _XML_MAX_MARKER_LEN = max(len(m) for m in _XML_TOOL_MARKERS)
 
@@ -393,7 +432,12 @@ class StreamingXmlToolGate:
         if not buffered:
             return "", []
         tool_calls = parse_xml_tool_calls(buffered)
-        leftover = strip_xml_tool_calls(buffered) if tool_calls else buffered
+        # Strip unconditionally. Gating this on `tool_calls` meant an orphaned
+        # parameter block — nothing to recover, since its <invoke> wrapper was
+        # already consumed upstream as a real call — was handed back verbatim
+        # and rendered as prose. strip_xml_tool_calls is a no-op on text that
+        # holds no tool-call markers, so non-XML buffers pass through untouched.
+        leftover = strip_xml_tool_calls(buffered)
         return leftover, tool_calls
 
 
