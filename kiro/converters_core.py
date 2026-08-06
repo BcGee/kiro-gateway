@@ -1421,29 +1421,12 @@ def build_kiro_history(messages: List[UnifiedMessage], model_id: str) -> List[Di
     for msg in messages:
         if msg.role == "user":
             content = extract_text_content(msg.content)
-            
-            # Fallback for empty content - Kiro API requires non-empty content
-            if not content:
-                content = "(empty placeholder)"
-            
-            user_input = {
-                "content": content,
-                "modelId": model_id,
-                "origin": "AI_EDITOR",
-            }
-            
-            # Process images - extract from message or content
-            # IMPORTANT: images go directly into userInputMessage, NOT into userInputMessageContext
-            # This matches the native Kiro IDE format
-            images = msg.images or extract_images_from_content(msg.content)
-            if images:
-                kiro_images = convert_images_to_kiro_format(images)
-                if kiro_images:
-                    user_input["images"] = kiro_images
-            
-            # Build userInputMessageContext for tools and toolResults only
+
+            # Build userInputMessageContext for tools and toolResults only.
+            # Resolved before the content fallback below, which needs to know
+            # whether this turn is a tool-result carrier.
             user_input_context: Dict[str, Any] = {}
-            
+
             # Process tool_results - convert to Kiro format if present
             if msg.tool_results:
                 kiro_tool_results = convert_tool_results_to_kiro_format(msg.tool_results)
@@ -1454,24 +1437,60 @@ def build_kiro_history(messages: List[UnifiedMessage], model_id: str) -> List[Di
                 tool_results = extract_tool_results_from_content(msg.content)
                 if tool_results:
                     user_input_context["toolResults"] = tool_results
-            
+
+            if not content:
+                # A tool-result turn carries no user prose by design. Same
+                # rationale as the assistant branch below: in an agent loop the
+                # two alternate, so a natural-language filler here lands in the
+                # model's history on every other line and eventually gets
+                # reproduced as output. The content key must exist (omitting it
+                # returns 400) but may be empty.
+                content = "" if user_input_context.get("toolResults") else "(empty placeholder)"
+
+            user_input = {
+                "content": content,
+                "modelId": model_id,
+                "origin": "AI_EDITOR",
+            }
+
+            # Process images - extract from message or content
+            # IMPORTANT: images go directly into userInputMessage, NOT into userInputMessageContext
+            # This matches the native Kiro IDE format
+            images = msg.images or extract_images_from_content(msg.content)
+            if images:
+                kiro_images = convert_images_to_kiro_format(images)
+                if kiro_images:
+                    user_input["images"] = kiro_images
+
             # Add context if not empty (contains toolResults only, not images)
             if user_input_context:
                 user_input["userInputMessageContext"] = user_input_context
-            
+
             history.append({"userInputMessage": user_input})
             
         elif msg.role == "assistant":
             content = extract_text_content(msg.content)
-            
-            # Fallback for empty content - Kiro API requires non-empty content
-            if not content:
-                content = "(empty placeholder)"
-            
-            assistant_response = {"content": content}
-            
-            # Process tool_calls
             tool_uses = extract_tool_uses_from_message(msg.content, msg.tool_calls)
+
+            if not content:
+                # A turn that only called tools has no text by design — it is not
+                # "missing" content, so it must not be given prose. Feeding the
+                # model hundreds of identical "(empty placeholder)" strings as its
+                # own past answers drags the next-token distribution onto them:
+                # observed 2026-08-05 in a session where 869 history entries read
+                # exactly that, after which 56 replies opened with "(empty
+                # placeholder)" and then degenerated into raw chain-of-thought,
+                # OpenAI-internal "Assistant to=functions.x commentary" syntax, and
+                # whitespace runs until the length cap.
+                #
+                # Probed against runtime.us-east-1.kiro.dev: the content key must
+                # be present (omitting it returns 400 "Improperly formed request")
+                # but an empty string is accepted. Keep the placeholder only for a
+                # genuinely contentless turn, where something has to stand in.
+                content = "" if tool_uses else "(empty placeholder)"
+
+            assistant_response = {"content": content}
+
             if tool_uses:
                 assistant_response["toolUses"] = tool_uses
             
