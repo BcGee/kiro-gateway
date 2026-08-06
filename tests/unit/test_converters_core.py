@@ -11,6 +11,7 @@ Tests for shared conversion logic used by both OpenAI and Anthropic adapters:
 - Thinking tag injection
 """
 
+import json
 import os
 import pytest
 from unittest.mock import patch
@@ -3792,6 +3793,93 @@ class TestBuildKiroHistory:
         assert "assistantResponseMessage" in result[0]
         assert result[0]["assistantResponseMessage"]["content"] == "Hi there"
     
+    def test_tool_call_turn_gets_empty_content_not_prose(self):
+        """
+        What it does: A tool-call-only assistant turn carries content="" .
+        Purpose: The turn is not "missing" text — it never had any. Filling it
+                 with a natural-language string puts that string in the model's
+                 own history on every tool turn; after enough of them the model
+                 starts reproducing it as output. Probed against the backend:
+                 the content key must exist, but may be empty.
+        """
+        print("Setup: Assistant turn with a tool call and no text...")
+        messages = [UnifiedMessage(
+            role="assistant",
+            content=None,
+            tool_calls=[{"id": "c1", "type": "function",
+                         "function": {"name": "read_file", "arguments": '{"path":"/tmp/x"}'}}],
+        )]
+
+        print("Action: Building history...")
+        result = build_kiro_history(messages, "claude-sonnet-4")
+
+        msg = result[0]["assistantResponseMessage"]
+        print(f"Result: {msg}")
+        assert "content" in msg, "the key is required by the backend"
+        assert msg["content"] == ""
+        assert msg["toolUses"]
+
+    def test_tool_result_turn_gets_empty_content_not_prose(self):
+        """
+        What it does: A tool-result user turn carries content="" .
+        Purpose: Same defect on the user side. In an agent loop the two
+                 alternate, so a filler here lands on every other history line.
+        """
+        print("Setup: User turn carrying only a tool result...")
+        messages = [UnifiedMessage(
+            role="user",
+            content=None,
+            tool_results=[{"tool_use_id": "c1", "content": "file contents", "is_error": False}],
+        )]
+
+        print("Action: Building history...")
+        result = build_kiro_history(messages, "claude-sonnet-4")
+
+        msg = result[0]["userInputMessage"]
+        print(f"Result: {msg}")
+        assert "content" in msg
+        assert msg["content"] == ""
+        assert msg["userInputMessageContext"]["toolResults"]
+
+    def test_genuinely_contentless_turn_keeps_placeholder(self):
+        """
+        What it does: A turn with neither text nor tools still gets the placeholder.
+        Purpose: Something has to stand in there; only the tool-carrying case
+                 was changed.
+        """
+        print("Setup: Assistant turn with no text and no tools...")
+        result = build_kiro_history(
+            [UnifiedMessage(role="assistant", content=None)], "claude-sonnet-4"
+        )
+
+        msg = result[0]["assistantResponseMessage"]
+        print(f"Result: {msg}")
+        assert msg["content"] == "(empty placeholder)"
+
+    def test_agent_loop_history_carries_no_placeholder(self):
+        """
+        What it does: A realistic tool-calling loop produces zero placeholders.
+        Purpose: Regression guard for the accumulation that caused the failure —
+                 869 identical strings in one session's history.
+        """
+        print("Setup: 8 alternating tool-call / tool-result turns...")
+        messages = [UnifiedMessage(role="user", content="check the screen")]
+        for i in range(8):
+            messages.append(UnifiedMessage(
+                role="assistant", content=None,
+                tool_calls=[{"id": f"c{i}", "type": "function",
+                             "function": {"name": "click", "arguments": "{}"}}]))
+            messages.append(UnifiedMessage(
+                role="user", content=None,
+                tool_results=[{"tool_use_id": f"c{i}", "content": "ok", "is_error": False}]))
+
+        print("Action: Building history...")
+        result = build_kiro_history(messages, "claude-sonnet-4")
+
+        rendered = json.dumps(result, ensure_ascii=False)
+        print(f"placeholder occurrences: {rendered.count('(empty placeholder)')}")
+        assert rendered.count("(empty placeholder)") == 0
+
     def test_expects_normalized_roles_only(self):
         """
         What it does: Verifies build_kiro_history only handles user/assistant roles.
